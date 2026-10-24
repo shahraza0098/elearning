@@ -32,6 +32,7 @@ export async function POST(req) {
       store,
       expiration_at_ms,
       purchased_at_ms,
+      period_type,
     } = event;
 
     // 3. Idempotency Check
@@ -75,8 +76,6 @@ export async function POST(req) {
     // 5. Determine new subscription status
     let statusUpdate = null;
     let willRenew = true;
-    let currentPeriodEnd = expiration_at_ms ? new Date(expiration_at_ms) : null;
-    let currentPeriodStart = purchased_at_ms ? new Date(purchased_at_ms) : null;
 
     switch (eventType) {
       case "INITIAL_PURCHASE":
@@ -100,50 +99,72 @@ export async function POST(req) {
         statusUpdate = "PAUSED";
         willRenew = false;
         break;
-      case "BILLING_ISSUE":
+      case "BILLING_ISSUE": {
         // Do not blindly revoke access. Google Play provides a grace period.
-        const nowMs = Date.now();
-        const isGracePeriod = expiration_at_ms && expiration_at_ms > nowMs;
+        const isGracePeriod = expiration_at_ms && expiration_at_ms > Date.now();
         statusUpdate = isGracePeriod ? "ACTIVE" : "HALTED";
-        willRenew = true; // Typically Google Play retries billing
+        willRenew = true; // Google Play retries billing
         break;
+      }
       default:
         break;
     }
 
-    // 6. Update Database
+    // 6. Work out which dates this event describes.
+    // TRIAL = free trial, INTRO = paid intro offer (e.g. ₹4 for 3 days).
+    // Both are stored as the trial window; NORMAL is the ₹499 paid period.
+    const periodStart = purchased_at_ms ? new Date(purchased_at_ms) : null;
+    const periodEnd = expiration_at_ms ? new Date(expiration_at_ms) : null;
+    const isTrialPeriod = period_type === "TRIAL" || period_type === "INTRO";
+
+    const dateFields = {};
+    if (statusUpdate === "ACTIVE" && periodEnd) {
+      if (isTrialPeriod) {
+        if (periodStart) dateFields.trialStartAt = periodStart;
+        dateFields.trialEndAt = periodEnd;
+      } else {
+        if (periodStart) dateFields.currentPeriodStart = periodStart;
+        dateFields.currentPeriodEnd = periodEnd;
+      }
+      // First ₹499 charge happens when the trial/current period ends
+      dateFields.nextChargeAt = willRenew ? periodEnd : null;
+    } else if (statusUpdate) {
+      dateFields.nextChargeAt = null;
+    }
+
+    // 7. Update Database
     if (statusUpdate) {
+      const common = {
+        status: statusUpdate,
+        provider: "REVENUECAT",
+        revenueCatAppUserId: clerkUserId,
+        revenueCatProductId: productId,
+        revenueCatEntitlementId: entitlementIds && entitlementIds.length > 0 ? entitlementIds[0] : null,
+        store,
+        environment,
+        willRenew,
+        ...dateFields,
+        ...(statusUpdate === "EXPIRED" ? { expiresAt: new Date() } : {}),
+        ...(eventType === "CANCELLATION" ? { cancelledAt: new Date() } : {}),
+      };
+
       await prisma.$transaction([
         prisma.subscription.upsert({
           where: { userId: user.id },
-          create: {
-            userId: user.id,
-            status: statusUpdate,
-            provider: "REVENUECAT",
-            revenueCatAppUserId: clerkUserId,
-            revenueCatProductId: productId,
-            revenueCatEntitlementId: entitlementIds && entitlementIds.length > 0 ? entitlementIds[0] : null,
-            store,
-            environment,
-            willRenew,
-            currentPeriodStart,
-            currentPeriodEnd,
-            ...(statusUpdate === "EXPIRED" ? { expiresAt: new Date() } : {}),
-            ...(eventType === "CANCELLATION" ? { cancelledAt: new Date() } : {}),
-          },
+          create: { userId: user.id, ...common },
           update: {
-            status: statusUpdate,
-            provider: "REVENUECAT",
-            revenueCatAppUserId: clerkUserId,
-            revenueCatProductId: productId,
-            revenueCatEntitlementId: entitlementIds && entitlementIds.length > 0 ? entitlementIds[0] : null,
-            store,
-            environment,
-            willRenew,
-            ...(currentPeriodStart ? { currentPeriodStart } : {}),
-            ...(currentPeriodEnd ? { currentPeriodEnd } : {}),
-            ...(statusUpdate === "EXPIRED" ? { expiresAt: new Date() } : {}),
-            ...(eventType === "CANCELLATION" ? { cancelledAt: new Date() } : {}),
+            ...common,
+            // A fresh purchase replaces leftover Razorpay-era data
+            ...(eventType === "INITIAL_PURCHASE"
+              ? {
+                  razorpaySubscriptionId: null,
+                  expiresAt: null,
+                  cancelledAt: null,
+                  ...(isTrialPeriod
+                    ? { currentPeriodStart: null, currentPeriodEnd: null }
+                    : { trialStartAt: null, trialEndAt: null }),
+                }
+              : {}),
             ...(eventType === "UNCANCELLATION" ? { cancelledAt: null } : {}),
           },
         }),

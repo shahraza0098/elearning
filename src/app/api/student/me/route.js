@@ -50,6 +50,7 @@ import { NextResponse } from "next/server";
 
 import prisma from "@/lib/prisma";
 import { requireStudent } from "@/lib/require-student";
+import { getSubscriptionAccess } from "@/lib/subscription-access";
 
 export async function GET(request) {
   const authResult = await requireStudent(request);
@@ -171,6 +172,11 @@ export async function GET(request) {
                 }
               : null,
           },
+
+          /**
+           * Server-computed access (trial or paid period is current)
+           */
+          access: getSubscriptionAccess(student.subscription),
 
           /**
            * Backward compatibility
